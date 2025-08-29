@@ -1,0 +1,485 @@
+<?php
+/**
+ * Sync WordPress user deletion with Newsletter database
+ * Directly deletes newsletter subscriber records when WordPress user is deleted
+ */
+
+// Hook into WordPress user deletion
+add_action('delete_user', 'delete_newsletter_subscriber_on_user_delete', 10, 2);
+
+/**
+ * Delete newsletter subscriber and all related records when WordPress user is deleted
+ * 
+ * @param int $user_id User ID being deleted
+ * @param int $reassign ID of user to reassign posts to (if any)
+ */
+function delete_newsletter_subscriber_on_user_delete($user_id, $reassign) {
+    // Get user data before it's deleted
+    $user = get_userdata($user_id);
+    if (!$user) {
+        return;
+    }
+    
+    $email = $user->user_email;
+    
+    global $wpdb;
+    
+    // First, get the subscriber ID from email
+    $subscriber = $wpdb->get_row($wpdb->prepare(
+        "SELECT id FROM {$wpdb->prefix}wpmlsubscribers WHERE email = %s",
+        $email
+    ));
+    
+    if (!$subscriber) {
+        error_log("Newsletter Sync: No subscriber found for email {$email} (User ID: {$user_id})");
+        return;
+    }
+    
+    $subscriber_id = $subscriber->id;
+    error_log("Newsletter Sync: Deleting subscriber ID {$subscriber_id} for email {$email}");
+    
+    // Start transaction for data integrity
+    $wpdb->query('START TRANSACTION');
+    
+    try {
+        // Delete from all related tables that have subscriber_id
+        $tables_to_clean = array(
+            'wpmlautoresponderemails' => 'subscriber_id',
+            'wpmlclicks' => 'subscriber_id',
+            'wpmlemails' => 'subscriber_id',
+            'wpmlorders' => 'subscriber_id',
+            'wpmlsubscribermetas' => 'subscriber_id',
+            'wpmlsubscriberslists' => 'subscriber_id',
+            'wpmlsubscribersoptions' => 'subscriber_id'
+        );
+        
+        $total_deleted = 0;
+        
+        foreach ($tables_to_clean as $table => $column) {
+            $table_name = $wpdb->prefix . $table;
+            
+            // Check if table exists
+            $table_exists = $wpdb->get_var("SHOW TABLES LIKE '{$table_name}'");
+            if (!$table_exists) {
+                continue;
+            }
+            
+            // Delete records
+            $deleted = $wpdb->delete(
+                $table_name,
+                array($column => $subscriber_id),
+                array('%d')
+            );
+            
+            if ($deleted !== false) {
+                $total_deleted += $deleted;
+                if ($deleted > 0) {
+                    error_log("Newsletter Sync: Deleted {$deleted} records from {$table_name}");
+                }
+            }
+        }
+        
+        // Finally, delete the subscriber record itself
+        $subscriber_deleted = $wpdb->delete(
+            $wpdb->prefix . 'wpmlsubscribers',
+            array('id' => $subscriber_id),
+            array('%d')
+        );
+        
+        if ($subscriber_deleted !== false) {
+            error_log("Newsletter Sync: Successfully deleted subscriber {$subscriber_id} ({$email})");
+            
+            // Commit transaction
+            $wpdb->query('COMMIT');
+            
+            // Store success in transient for admin notice
+            set_transient('newsletter_deletion_success_' . $user_id, array(
+                'email' => $email,
+                'subscriber_id' => $subscriber_id,
+                'related_records' => $total_deleted
+            ), 300);
+        } else {
+            throw new Exception("Failed to delete subscriber record");
+        }
+        
+    } catch (Exception $e) {
+        // Rollback transaction on error
+        $wpdb->query('ROLLBACK');
+        
+        error_log("Newsletter Sync Error: " . $e->getMessage());
+        
+        // Store error in transient for admin notice
+        set_transient('newsletter_deletion_error_' . $user_id, array(
+            'email' => $email,
+            'error' => $e->getMessage()
+        ), 300);
+    }
+}
+
+/**
+ * Display admin notices about newsletter deletion status
+ */
+add_action('admin_notices', 'show_newsletter_deletion_notices');
+function show_newsletter_deletion_notices() {
+    // Check for any deletion status transients
+    global $wpdb;
+    $transients = $wpdb->get_col(
+        "SELECT option_name FROM {$wpdb->options} 
+        WHERE option_name LIKE '_transient_newsletter_deletion_%'"
+    );
+    
+    foreach ($transients as $transient) {
+        $key = str_replace('_transient_', '', $transient);
+        $data = get_transient(str_replace('_transient_', '', $transient));
+        
+        if ($data) {
+            if (strpos($key, 'success') !== false) {
+                ?>
+                <div class="notice notice-success is-dismissible">
+                    <p>Newsletter subscriber <?php echo esc_html($data['email']); ?> (ID: <?php echo esc_html($data['subscriber_id']); ?>) was successfully deleted along with <?php echo esc_html($data['related_records']); ?> related records.</p>
+                </div>
+                <?php
+            } elseif (strpos($key, 'error') !== false) {
+                ?>
+                <div class="notice notice-error is-dismissible">
+                    <p>Failed to delete newsletter subscriber <?php echo esc_html($data['email']); ?>: <?php echo esc_html($data['error']); ?></p>
+                </div>
+                <?php
+            }
+            
+            delete_transient(str_replace('_transient_', '', $transient));
+        }
+    }
+}
+
+/**
+ * Bulk cleanup function to delete orphaned newsletter subscribers
+ * (subscribers whose WordPress users no longer exist)
+ */
+function cleanup_orphaned_newsletter_subscribers() {
+    if (!current_user_can('manage_options')) {
+        return array('error' => 'Insufficient permissions');
+    }
+    
+    global $wpdb;
+    
+    // Find newsletter subscribers with no matching WordPress user
+    $orphaned_subscribers = $wpdb->get_results("
+        SELECT s.id, s.email 
+        FROM {$wpdb->prefix}wpmlsubscribers s
+        LEFT JOIN {$wpdb->prefix}users u ON s.email = u.user_email
+        WHERE u.ID IS NULL
+    ");
+    
+    $deleted_count = 0;
+    $error_count = 0;
+    $total_related_deleted = 0;
+    
+    foreach ($orphaned_subscribers as $subscriber) {
+        $subscriber_id = $subscriber->id;
+        
+        // Start transaction
+        $wpdb->query('START TRANSACTION');
+        
+        try {
+            // Delete from all related tables
+            $tables_to_clean = array(
+                'wpmlautoresponderemails' => 'subscriber_id',
+                'wpmlclicks' => 'subscriber_id',
+                'wpmlemails' => 'subscriber_id',
+                'wpmlorders' => 'subscriber_id',
+                'wpmlsubscribermetas' => 'subscriber_id',
+                'wpmlsubscriberslists' => 'subscriber_id',
+                'wpmlsubscribersoptions' => 'subscriber_id'
+            );
+            
+            foreach ($tables_to_clean as $table => $column) {
+                $table_name = $wpdb->prefix . $table;
+                
+                // Check if table exists
+                $table_exists = $wpdb->get_var("SHOW TABLES LIKE '{$table_name}'");
+                if (!$table_exists) {
+                    continue;
+                }
+                
+                $deleted = $wpdb->delete(
+                    $table_name,
+                    array($column => $subscriber_id),
+                    array('%d')
+                );
+                
+                if ($deleted !== false && $deleted > 0) {
+                    $total_related_deleted += $deleted;
+                }
+            }
+            
+            // Delete the subscriber
+            $subscriber_deleted = $wpdb->delete(
+                $wpdb->prefix . 'wpmlsubscribers',
+                array('id' => $subscriber_id),
+                array('%d')
+            );
+            
+            if ($subscriber_deleted !== false) {
+                $wpdb->query('COMMIT');
+                $deleted_count++;
+            } else {
+                throw new Exception("Failed to delete subscriber");
+            }
+            
+        } catch (Exception $e) {
+            $wpdb->query('ROLLBACK');
+            $error_count++;
+            error_log("Newsletter Cleanup Error for subscriber {$subscriber_id}: " . $e->getMessage());
+        }
+    }
+    
+    return array(
+        'total' => count($orphaned_subscribers),
+        'deleted' => $deleted_count,
+        'errors' => $error_count,
+        'related_deleted' => $total_related_deleted
+    );
+}
+
+/**
+ * Add admin page for manual cleanup and testing
+ */
+add_action('admin_menu', 'add_newsletter_cleanup_menu');
+function add_newsletter_cleanup_menu() {
+    add_submenu_page(
+        'users.php',
+        'Newsletter Cleanup',
+        'Newsletter Cleanup',
+        'manage_options',
+        'newsletter-cleanup',
+        'newsletter_cleanup_page'
+    );
+}
+
+function newsletter_cleanup_page() {
+    ?>
+    <div class="wrap">
+        <h1>Newsletter Subscriber Cleanup</h1>
+        
+        <?php
+        // Test deletion functionality
+        if (isset($_POST['test_delete']) && wp_verify_nonce($_POST['test_nonce'], 'test_deletion')) {
+            $test_email = sanitize_email($_POST['test_email']);
+            
+            echo '<div class="notice notice-info"><p>Testing direct database deletion for: ' . esc_html($test_email) . '</p></div>';
+            
+            // Get subscriber info
+            global $wpdb;
+            $subscriber = $wpdb->get_row($wpdb->prepare(
+                "SELECT id, email FROM {$wpdb->prefix}wpmlsubscribers WHERE email = %s",
+                $test_email
+            ));
+            
+            if ($subscriber) {
+                echo '<div class="notice notice-info"><p>Found subscriber ID: ' . $subscriber->id . '</p></div>';
+                
+                // Show related records that would be deleted
+                $tables_to_check = array(
+                    'wpmlautoresponderemails' => 'subscriber_id',
+                    'wpmlclicks' => 'subscriber_id',
+                    'wpmlemails' => 'subscriber_id',
+                    'wpmlorders' => 'subscriber_id',
+                    'wpmlsubscribermetas' => 'subscriber_id',
+                    'wpmlsubscriberslists' => 'subscriber_id',
+                    'wpmlsubscribersoptions' => 'subscriber_id'
+                );
+                
+                echo '<div class="notice notice-warning"><p><strong>Related records that would be deleted:</strong></p><ul>';
+                
+                foreach ($tables_to_check as $table => $column) {
+                    $table_name = $wpdb->prefix . $table;
+                    $count = $wpdb->get_var($wpdb->prepare(
+                        "SELECT COUNT(*) FROM {$table_name} WHERE {$column} = %d",
+                        $subscriber->id
+                    ));
+                    
+                    if ($count > 0) {
+                        echo '<li>' . esc_html($table) . ': ' . $count . ' records</li>';
+                    }
+                }
+                
+                echo '</ul></div>';
+                
+                // Perform the deletion if confirmed
+                if (isset($_POST['confirm_delete']) && $_POST['confirm_delete'] == 'yes') {
+                    // Get the user if it exists
+                    $user = get_user_by('email', $test_email);
+                    if ($user) {
+                        // Use the real user ID
+                        delete_newsletter_subscriber_on_user_delete($user->ID, null);
+                    } else {
+                        // Manually call the deletion with just the email
+                        global $wpdb;
+                        
+                        // Get subscriber directly
+                        $subscriber = $wpdb->get_row($wpdb->prepare(
+                            "SELECT id FROM {$wpdb->prefix}wpmlsubscribers WHERE email = %s",
+                            $test_email
+                        ));
+                        
+                        if ($subscriber) {
+                            $subscriber_id = $subscriber->id;
+                            
+                            // Start transaction
+                            $wpdb->query('START TRANSACTION');
+                            
+                            try {
+                                // Delete from all related tables
+                                $tables_to_clean = array(
+                                    'wpmlautoresponderemails' => 'subscriber_id',
+                                    'wpmlclicks' => 'subscriber_id',
+                                    'wpmlemails' => 'subscriber_id',
+                                    'wpmlorders' => 'subscriber_id',
+                                    'wpmlsubscribermetas' => 'subscriber_id',
+                                    'wpmlsubscriberslists' => 'subscriber_id',
+                                    'wpmlsubscribersoptions' => 'subscriber_id'
+                                );
+                                
+                                $total_deleted = 0;
+                                
+                                foreach ($tables_to_clean as $table => $column) {
+                                    $table_name = $wpdb->prefix . $table;
+                                    
+                                    // Check if table exists
+                                    $table_exists = $wpdb->get_var("SHOW TABLES LIKE '{$table_name}'");
+                                    if (!$table_exists) {
+                                        continue;
+                                    }
+                                    
+                                    $deleted = $wpdb->delete(
+                                        $table_name,
+                                        array($column => $subscriber_id),
+                                        array('%d')
+                                    );
+                                    
+                                    if ($deleted !== false && $deleted > 0) {
+                                        $total_deleted += $deleted;
+                                    }
+                                }
+                                
+                                // Delete the subscriber
+                                $subscriber_deleted = $wpdb->delete(
+                                    $wpdb->prefix . 'wpmlsubscribers',
+                                    array('id' => $subscriber_id),
+                                    array('%d')
+                                );
+                                
+                                if ($subscriber_deleted !== false) {
+                                    $wpdb->query('COMMIT');
+                                    echo '<div class="notice notice-success"><p>Successfully deleted subscriber ' . esc_html($test_email) . ' and ' . $total_deleted . ' related records.</p></div>';
+                                } else {
+                                    throw new Exception("Failed to delete subscriber");
+                                }
+                                
+                            } catch (Exception $e) {
+                                $wpdb->query('ROLLBACK');
+                                echo '<div class="notice notice-error"><p>Error: ' . esc_html($e->getMessage()) . '</p></div>';
+                            }
+                        }
+                    }
+                }
+            } else {
+                echo '<div class="notice notice-error"><p>No subscriber found with that email.</p></div>';
+            }
+        }
+        
+        // Cleanup orphaned subscribers
+        if (isset($_POST['cleanup']) && wp_verify_nonce($_POST['cleanup_nonce'], 'newsletter_cleanup')) {
+            echo '<div class="notice notice-info"><p>Running cleanup...</p></div>';
+            
+            $result = cleanup_orphaned_newsletter_subscribers();
+            
+            if ($result['deleted'] > 0) {
+                echo '<div class="notice notice-success"><p>';
+                echo 'Successfully deleted ' . $result['deleted'] . ' orphaned newsletter subscribers';
+                echo ' and ' . $result['related_deleted'] . ' related records.';
+                echo '</p></div>';
+            }
+            
+            if ($result['errors'] > 0) {
+                echo '<div class="notice notice-error"><p>';
+                echo 'Failed to delete ' . $result['errors'] . ' subscribers.';
+                echo '</p></div>';
+            }
+            
+            if ($result['total'] == 0) {
+                echo '<div class="notice notice-success"><p>No orphaned subscribers found!</p></div>';
+            }
+        }
+        
+        // Check for orphaned subscribers
+        global $wpdb;
+        $orphaned_count = $wpdb->get_var("
+            SELECT COUNT(*) 
+            FROM {$wpdb->prefix}wpmlsubscribers s
+            LEFT JOIN {$wpdb->prefix}users u ON s.email = u.user_email
+            WHERE u.ID IS NULL
+        ");
+        ?>
+        
+        <div class="card" style="max-width: 600px; margin-top: 20px;">
+            <h2>Test Direct Database Deletion</h2>
+            <form method="post">
+                <?php wp_nonce_field('test_deletion', 'test_nonce'); ?>
+                <p>
+                    <label>Email to test delete:</label><br>
+                    <input type="email" name="test_email" style="width: 300px;" required>
+                </p>
+                <p>
+                    <label>
+                        <input type="checkbox" name="confirm_delete" value="yes">
+                        Actually perform the deletion (not just preview)
+                    </label>
+                </p>
+                <p class="submit">
+                    <input type="submit" name="test_delete" class="button" value="Test Delete">
+                </p>
+            </form>
+        </div>
+        
+        <div class="card" style="max-width: 600px; margin-top: 20px;">
+            <h2>Orphaned Newsletter Subscribers</h2>
+            <p>Newsletter subscribers whose WordPress users no longer exist: <strong><?php echo $orphaned_count; ?></strong></p>
+            
+            <?php if ($orphaned_count > 0): ?>
+                <form method="post">
+                    <?php wp_nonce_field('newsletter_cleanup', 'cleanup_nonce'); ?>
+                    <p class="submit">
+                        <input type="submit" name="cleanup" class="button button-primary" value="Delete All Orphaned Subscribers" onclick="return confirm('Are you sure you want to delete all orphaned newsletter subscribers?');">
+                    </p>
+                </form>
+            <?php else: ?>
+                <p style="color: green;">✓ All newsletter subscribers have matching WordPress users!</p>
+            <?php endif; ?>
+        </div>
+        
+        <div class="card" style="max-width: 600px; margin-top: 20px;">
+            <h2>How It Works</h2>
+            <p>When a WordPress user is deleted, this system automatically:</p>
+            <ol>
+                <li>Finds the newsletter subscriber with matching email</li>
+                <li>Deletes all related records from these tables:
+                    <ul>
+                        <li>Autoresponder emails</li>
+                        <li>Click tracking data</li>
+                        <li>Email history</li>
+                        <li>Orders</li>
+                        <li>Subscriber metadata</li>
+                        <li>List subscriptions</li>
+                        <li>Subscriber options</li>
+                    </ul>
+                </li>
+                <li>Deletes the main subscriber record</li>
+            </ol>
+            <p>All deletions are wrapped in database transactions for data integrity.</p>
+        </div>
+    </div>
+    <?php
+}
+?>
