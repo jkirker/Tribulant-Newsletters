@@ -1,7 +1,8 @@
 <?php
 /**
- * Sync WordPress user deletion with Newsletter database
+ * Sync WordPress user deletion with Newsletter database v1.1
  * Directly deletes newsletter subscriber records when WordPress user is deleted
+ * Also removes from bounce and unsubscribe lists
  */
 
 // Hook into WordPress user deletion
@@ -24,7 +25,32 @@ function delete_newsletter_subscriber_on_user_delete($user_id, $reassign) {
     
     global $wpdb;
     
-    // First, get the subscriber ID from email
+    // Remove from bounce list
+    $bounce_deleted = $wpdb->delete(
+        $wpdb->prefix . 'wpmlbounces',
+        array('email' => $email),
+        array('%s')
+    );
+    
+    if ($bounce_deleted !== false && $bounce_deleted > 0) {
+        error_log("Newsletter Sync: Deleted {$bounce_deleted} bounce records for {$email}");
+    }
+    
+    // Remove from unsubscribe list
+    $unsubscribe_table = $wpdb->prefix . 'wpmlunsubscribes';
+    if ($wpdb->get_var("SHOW TABLES LIKE '$unsubscribe_table'") == $unsubscribe_table) {
+        $unsub_deleted = $wpdb->delete(
+            $unsubscribe_table,
+            array('email' => $email),
+            array('%s')
+        );
+        
+        if ($unsub_deleted !== false && $unsub_deleted > 0) {
+            error_log("Newsletter Sync: Deleted {$unsub_deleted} unsubscribe records for {$email}");
+        }
+    }
+    
+    // Get the subscriber ID from email
     $subscriber = $wpdb->get_row($wpdb->prepare(
         "SELECT id FROM {$wpdb->prefix}wpmlsubscribers WHERE email = %s",
         $email
@@ -96,7 +122,9 @@ function delete_newsletter_subscriber_on_user_delete($user_id, $reassign) {
             set_transient('newsletter_deletion_success_' . $user_id, array(
                 'email' => $email,
                 'subscriber_id' => $subscriber_id,
-                'related_records' => $total_deleted
+                'related_records' => $total_deleted,
+                'bounce_records' => $bounce_deleted ?: 0,
+                'unsubscribe_records' => isset($unsub_deleted) ? $unsub_deleted : 0
             ), 300);
         } else {
             throw new Exception("Failed to delete subscriber record");
@@ -134,9 +162,26 @@ function show_newsletter_deletion_notices() {
         
         if ($data) {
             if (strpos($key, 'success') !== false) {
+                $message = sprintf(
+                    'Newsletter subscriber %s (ID: %d) was successfully deleted along with %d related records',
+                    esc_html($data['email']),
+                    esc_html($data['subscriber_id']),
+                    esc_html($data['related_records'])
+                );
+                
+                if (!empty($data['bounce_records'])) {
+                    $message .= sprintf(', %d bounce records', $data['bounce_records']);
+                }
+                
+                if (!empty($data['unsubscribe_records'])) {
+                    $message .= sprintf(', and %d unsubscribe records', $data['unsubscribe_records']);
+                }
+                
+                $message .= '.';
+                
                 ?>
                 <div class="notice notice-success is-dismissible">
-                    <p>Newsletter subscriber <?php echo esc_html($data['email']); ?> (ID: <?php echo esc_html($data['subscriber_id']); ?>) was successfully deleted along with <?php echo esc_html($data['related_records']); ?> related records.</p>
+                    <p><?php echo $message; ?></p>
                 </div>
                 <?php
             } elseif (strpos($key, 'error') !== false) {
@@ -174,14 +219,42 @@ function cleanup_orphaned_newsletter_subscribers() {
     $deleted_count = 0;
     $error_count = 0;
     $total_related_deleted = 0;
+    $total_bounce_deleted = 0;
+    $total_unsub_deleted = 0;
     
     foreach ($orphaned_subscribers as $subscriber) {
         $subscriber_id = $subscriber->id;
+        $email = $subscriber->email;
         
         // Start transaction
         $wpdb->query('START TRANSACTION');
         
         try {
+            // Remove from bounce list
+            $bounce_deleted = $wpdb->delete(
+                $wpdb->prefix . 'wpmlbounces',
+                array('email' => $email),
+                array('%s')
+            );
+            
+            if ($bounce_deleted !== false && $bounce_deleted > 0) {
+                $total_bounce_deleted += $bounce_deleted;
+            }
+            
+            // Remove from unsubscribe list
+            $unsubscribe_table = $wpdb->prefix . 'wpmlunsubscribes';
+            if ($wpdb->get_var("SHOW TABLES LIKE '$unsubscribe_table'") == $unsubscribe_table) {
+                $unsub_deleted = $wpdb->delete(
+                    $unsubscribe_table,
+                    array('email' => $email),
+                    array('%s')
+                );
+                
+                if ($unsub_deleted !== false && $unsub_deleted > 0) {
+                    $total_unsub_deleted += $unsub_deleted;
+                }
+            }
+            
             // Delete from all related tables
             $tables_to_clean = array(
                 'wpmlautoresponderemails' => 'subscriber_id',
@@ -238,7 +311,9 @@ function cleanup_orphaned_newsletter_subscribers() {
         'total' => count($orphaned_subscribers),
         'deleted' => $deleted_count,
         'errors' => $error_count,
-        'related_deleted' => $total_related_deleted
+        'related_deleted' => $total_related_deleted,
+        'bounce_deleted' => $total_bounce_deleted,
+        'unsubscribe_deleted' => $total_unsub_deleted
     );
 }
 
@@ -292,6 +367,24 @@ function newsletter_cleanup_page() {
                 
                 echo '<div class="notice notice-warning"><p><strong>Related records that would be deleted:</strong></p><ul>';
                 
+                // Check bounce records
+                $bounce_count = $wpdb->get_var($wpdb->prepare(
+                    "SELECT COUNT(*) FROM {$wpdb->prefix}wpmlbounces WHERE email = %s",
+                    $test_email
+                ));
+                if ($bounce_count > 0) {
+                    echo '<li>wpmlbounces: ' . $bounce_count . ' records</li>';
+                }
+                
+                // Check unsubscribe records
+                $unsub_count = $wpdb->get_var($wpdb->prepare(
+                    "SELECT COUNT(*) FROM {$wpdb->prefix}wpmlunsubscribes WHERE email = %s",
+                    $test_email
+                ));
+                if ($unsub_count > 0) {
+                    echo '<li>wpmlunsubscribes: ' . $unsub_count . ' records</li>';
+                }
+                
                 foreach ($tables_to_check as $table => $column) {
                     $table_name = $wpdb->prefix . $table;
                     $count = $wpdb->get_var($wpdb->prepare(
@@ -317,19 +410,36 @@ function newsletter_cleanup_page() {
                         // Manually call the deletion with just the email
                         global $wpdb;
                         
-                        // Get subscriber directly
-                        $subscriber = $wpdb->get_row($wpdb->prepare(
-                            "SELECT id FROM {$wpdb->prefix}wpmlsubscribers WHERE email = %s",
-                            $test_email
-                        ));
+                        // Start transaction
+                        $wpdb->query('START TRANSACTION');
                         
-                        if ($subscriber) {
-                            $subscriber_id = $subscriber->id;
+                        try {
+                            // Remove from bounce list
+                            $bounce_deleted = $wpdb->delete(
+                                $wpdb->prefix . 'wpmlbounces',
+                                array('email' => $test_email),
+                                array('%s')
+                            );
                             
-                            // Start transaction
-                            $wpdb->query('START TRANSACTION');
+                            // Remove from unsubscribe list
+                            $unsubscribe_table = $wpdb->prefix . 'wpmlunsubscribes';
+                            if ($wpdb->get_var("SHOW TABLES LIKE '$unsubscribe_table'") == $unsubscribe_table) {
+                                $unsub_deleted = $wpdb->delete(
+                                    $unsubscribe_table,
+                                    array('email' => $test_email),
+                                    array('%s')
+                                );
+                            }
                             
-                            try {
+                            // Get subscriber directly
+                            $subscriber = $wpdb->get_row($wpdb->prepare(
+                                "SELECT id FROM {$wpdb->prefix}wpmlsubscribers WHERE email = %s",
+                                $test_email
+                            ));
+                            
+                            if ($subscriber) {
+                                $subscriber_id = $subscriber->id;
+                                
                                 // Delete from all related tables
                                 $tables_to_clean = array(
                                     'wpmlautoresponderemails' => 'subscriber_id',
@@ -372,15 +482,25 @@ function newsletter_cleanup_page() {
                                 
                                 if ($subscriber_deleted !== false) {
                                     $wpdb->query('COMMIT');
-                                    echo '<div class="notice notice-success"><p>Successfully deleted subscriber ' . esc_html($test_email) . ' and ' . $total_deleted . ' related records.</p></div>';
+                                    
+                                    $message = 'Successfully deleted subscriber ' . esc_html($test_email) . ' and ' . $total_deleted . ' related records';
+                                    if (!empty($bounce_deleted)) {
+                                        $message .= ', ' . $bounce_deleted . ' bounce records';
+                                    }
+                                    if (!empty($unsub_deleted)) {
+                                        $message .= ', ' . $unsub_deleted . ' unsubscribe records';
+                                    }
+                                    $message .= '.';
+                                    
+                                    echo '<div class="notice notice-success"><p>' . $message . '</p></div>';
                                 } else {
                                     throw new Exception("Failed to delete subscriber");
                                 }
                                 
-                            } catch (Exception $e) {
-                                $wpdb->query('ROLLBACK');
-                                echo '<div class="notice notice-error"><p>Error: ' . esc_html($e->getMessage()) . '</p></div>';
                             }
+                        } catch (Exception $e) {
+                            $wpdb->query('ROLLBACK');
+                            echo '<div class="notice notice-error"><p>Error: ' . esc_html($e->getMessage()) . '</p></div>';
                         }
                     }
                 }
@@ -396,10 +516,20 @@ function newsletter_cleanup_page() {
             $result = cleanup_orphaned_newsletter_subscribers();
             
             if ($result['deleted'] > 0) {
-                echo '<div class="notice notice-success"><p>';
-                echo 'Successfully deleted ' . $result['deleted'] . ' orphaned newsletter subscribers';
-                echo ' and ' . $result['related_deleted'] . ' related records.';
-                echo '</p></div>';
+                $message = 'Successfully deleted ' . $result['deleted'] . ' orphaned newsletter subscribers';
+                $message .= ' and ' . $result['related_deleted'] . ' related records';
+                
+                if ($result['bounce_deleted'] > 0) {
+                    $message .= ', ' . $result['bounce_deleted'] . ' bounce records';
+                }
+                
+                if ($result['unsubscribe_deleted'] > 0) {
+                    $message .= ', ' . $result['unsubscribe_deleted'] . ' unsubscribe records';
+                }
+                
+                $message .= '.';
+                
+                echo '<div class="notice notice-success"><p>' . $message . '</p></div>';
             }
             
             if ($result['errors'] > 0) {
@@ -463,6 +593,8 @@ function newsletter_cleanup_page() {
             <h2>How It Works</h2>
             <p>When a WordPress user is deleted, this system automatically:</p>
             <ol>
+                <li>Removes email from bounce list (wpmlbounces)</li>
+                <li>Removes email from unsubscribe list (wpmlunsubscribes)</li>
                 <li>Finds the newsletter subscriber with matching email</li>
                 <li>Deletes all related records from these tables:
                     <ul>
